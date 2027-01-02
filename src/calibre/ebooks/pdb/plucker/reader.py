@@ -352,7 +352,7 @@ class Reader(FormatReader):
 
         # Store useful information from the metadata section locally
         # to make access easier.
-        if self.metadata_section_number:
+        if self.metadata_section_number is not None:
             mdata_section = self.sections[self.metadata_section_number][1]
             assert isinstance(mdata_section, SectionMetadata)
             self.default_encoding = mdata_section.default_encoding
@@ -736,16 +736,14 @@ class Reader(FormatReader):
                 # function it modifies).
                 elif c == 0x9A:
                     offset += 2
-            elif c == 0xA0:
-                html += '&nbsp;'
-            elif c == 0x26:
-                html += '&amp;'
-            elif c == 0x3C:
-                html += '&lt;'
-            elif c == 0x3E:
-                html += '&gt;'
             else:
-                html += chr(c)
+                # Text up to the next function or paragraph, in the encoding of the book
+                end = offset + 1
+                while end < len(d) and d[end] != 0 and end not in paragraph_offsets:
+                    end += 1
+                text = d[offset:end].decode(self.default_encoding, 'replace')
+                html += text.replace('&', '&amp;').replace('<', '&lt;').replace('>', '&gt;').replace('\xa0', '&nbsp;')
+                offset = end - 1
             offset += 1
             if offset in paragraph_offsets:
                 need_set_p_id = True
@@ -767,12 +765,15 @@ def find_tests() -> unittest.TestSuite:
     from calibre.utils.logging import DevNull
     from calibre.utils.xml_parse import safe_xml_fromstring
 
-    def plucker_book(phtml: bytes) -> io.BytesIO:
+    def plucker_book(phtml: bytes, charset: int = 0) -> io.BytesIO:
         index = struct.pack('>HHHHH', 1, 1, 1, 0, 2)
-        text = struct.pack('>HHHBBHH', 2, 1, len(phtml), DATATYPE_PHTML, 0, len(phtml), 0) + phtml
+        records = [index]
+        if charset:
+            records.append(struct.pack('>HHHBBHHHH', 3, 0, 8, DATATYPE_METADATA, 0, 1, 1, 1, charset))
+        records.append(struct.pack('>HHHBBHH', 2, 1, len(phtml), DATATYPE_PHTML, 0, len(phtml), 0) + phtml)
         ans = io.BytesIO()
-        PdbHeaderBuilder('DataPlkr', 'Book').build_header((len(index), len(text)), ans)
-        ans.write(index + text)
+        PdbHeaderBuilder('DataPlkr', 'Book').build_header([len(r) for r in records], ans)
+        ans.write(b''.join(records))
         return ans
 
     class Test(unittest.TestCase):
@@ -811,5 +812,25 @@ def find_tests() -> unittest.TestSuite:
             # A paragraph starting right after the alternate text
             d = b'a' + char(0x20AC, b'&#8364;')
             self.assertEqual(reader.process_phtml(d + b'b', (len(d),)), '<p id="p0">a€</p>\n<p id="p1">b</p>')
+
+        def test_plucker_encoding(self) -> None:
+            for charset, text in ((2251, 'Привет, мир'), (10, 'Καλημέρα'), (2250, 'Žluťoučký kůň'), (106, 'Café 日本'), (0, 'Café')):
+                phtml = (text + ' & <\xa0').encode(MIBNUM_TO_NAME.get(charset, 'latin-1'))
+                stream = plucker_book(phtml, charset)
+                reader = Reader(PdbHeaderReader(stream), stream, DevNull(), cast('Values', None))
+                with self.subTest(charset=charset):
+                    section = reader.sections[reader.uid_section_number[2]][1]
+                    assert isinstance(section, SectionText)
+                    html = reader.process_phtml(section.data, section.header.paragraph_offsets)
+                    self.assertEqual(html, f'<p id="p0">{text} &amp; &lt;&nbsp;</p>\n')
+            # Text that looks like an entity is kept as written
+            stream = plucker_book(b'', 0)
+            reader = Reader(PdbHeaderReader(stream), stream, DevNull(), cast('Values', None))
+            self.assertEqual(reader.process_phtml(b'AT&amp;T &lt;b&gt;', ()), '<p id="p0">AT&amp;amp;T &amp;lt;b&amp;gt;</p>')
+            # A paragraph starting in the middle of text
+            stream = plucker_book(b'', 2251)
+            reader = Reader(PdbHeaderReader(stream), stream, DevNull(), cast('Values', None))
+            d = 'Один'.encode('cp1251')
+            self.assertEqual(reader.process_phtml(d + 'Два'.encode('cp1251'), (len(d),)), '<p id="p0">Один</p>\n<p id="p1">Два</p>')
 
     return unittest.defaultTestLoader.loadTestsFromTestCase(Test)
